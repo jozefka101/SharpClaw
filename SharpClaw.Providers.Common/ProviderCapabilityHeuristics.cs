@@ -21,6 +21,8 @@ namespace SharpClaw.Providers.Common;
 /// </remarks>
 public static class ProviderCapabilityHeuristics
 {
+    private const string TranscriptionCapability = "transcription";
+
     private static string ToKey(string name) => name.ToLowerInvariant();
 
     /// <summary>
@@ -130,6 +132,11 @@ public static class ProviderCapabilityHeuristics
 
     public static HashSet<string> ForAnthropic(string name)
         => Resolve(name, IsAnthropicChat, IsAnthropicVision);
+
+    public static HashSet<string> ForElevenLabs(string name)
+        => string.Equals(name, "scribe_v2", StringComparison.OrdinalIgnoreCase)
+            ? [TranscriptionCapability]
+            : [];
 
     public static HashSet<string> ForGoogle(string name)
         => Resolve(name, IsGoogleChat, IsGoogleVision);

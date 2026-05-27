@@ -1,0 +1,7 @@
+{
+  "id": "sharpclaw_providers_elevenlabs",
+  "displayName": "ElevenLabs Provider",
+  "version": "1.0.0",
+  "enabled": true,
+  "toolPrefix": "pe"
+}
