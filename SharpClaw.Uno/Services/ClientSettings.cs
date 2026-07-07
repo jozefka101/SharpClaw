@@ -21,12 +21,6 @@ namespace SharpClaw.Services;
 /// </summary>
 public sealed class ClientSettings
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private readonly FrontendInstanceService _frontendInstance;
     private readonly object _lock = new();
     private Dictionary<string, string> _values;
@@ -119,7 +113,7 @@ public sealed class ClientSettings
                 return new(StringComparer.Ordinal);
 
             var json = File.ReadAllText(_settingsPath);
-            return JsonSerializer.Deserialize<Dictionary<string, string>>(json, JsonOptions)
+            return JsonSerializer.Deserialize(json, ClientSettingsJsonContext.Default.DictionaryStringString)
                    ?? new(StringComparer.Ordinal);
         }
         catch
@@ -137,7 +131,7 @@ public sealed class ClientSettings
             if (!Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
 
-            var json = JsonSerializer.Serialize(_values, JsonOptions);
+            var json = JsonSerializer.Serialize(_values, ClientSettingsJsonContext.Default.DictionaryStringString);
             File.WriteAllText(_settingsPath, json);
         }
         catch
@@ -147,3 +141,9 @@ public sealed class ClientSettings
         }
     }
 }
+
+[JsonSourceGenerationOptions(
+    WriteIndented = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+internal sealed partial class ClientSettingsJsonContext : JsonSerializerContext;
