@@ -57,6 +57,71 @@ Visual Studio or VS Code bridge, a Neovim adapter, a legacy desktop app, or a
 provider that is not OpenAI-compatible. A sufficiently trusted agent can even
 help build and hot-load new modules while SharpClaw is running.
 
+## Add Your Own Features
+
+SharpClaw is designed so new capabilities do not have to wait for Core to grow.
+Modules put specific features at the edge while Core keeps owning identity,
+permissions, persistence, task execution, provider routing, and audit trails.
+
+| Want to add this feature? | Build it as this kind of module |
+| --- | --- |
+| Computer Use | A desktop-control module with screen capture, mouse, keyboard, policy, approvals, and task steps. |
+| A browser agent | A browser module with tabs, navigation, page extraction, downloads, screenshots, and per-site permissions. |
+| A Visual Studio, VS Code, or Neovim bridge | An editor module with file context, diagnostics, selections, commands, terminal access, and review tools. |
+| A legacy desktop app integration | An app module that wraps COM, IPC, CLI commands, files, windows, or automation hooks as typed tools. |
+| A model provider that does not match existing APIs | A provider module with model sync, request translation, streaming, cost data, and parameter validation. |
+| A domain workflow such as intake, release, or triage | An automation module with triggers, task steps, shared resources, logs, and optional gateway endpoints. |
+| A customer-facing product surface | A gateway or frontend module with routes, UI hooks, background workers, resources, and agent contracts. |
+| A capability unique to your team or industry | A purpose-built module with the tools, policies, screens, and task steps your agents need. |
+
+Once a module exists, the same feature can be permissioned, reused, hot-loaded,
+audited, exposed to tasks, and shared with other users instead of being trapped
+inside one local script.
+
+## Tasks As Structural Backpressure
+
+SharpClaw tasks are C# scripts. In everyday terms, a task is a fixed workflow
+that gives an agent the exact tools for one job, watches the handoffs, and
+keeps the work from drifting until a real finish condition is reached.
+
+This inbox flow is just one example of that pattern.
+
+```mermaid
+flowchart TD
+    Email["New email arrives"]
+    Trigger["Task is triggered<br/>for this inbox rule"]
+    Reviewer["Reviewer agent reads it<br/>and chooses next actions"]
+    Toolbelt["Task-specific tools only:<br/>read thread, search records,<br/>open ticket, draft reply"]
+    Plan["Reviewer splits the work"]
+    Agents["Smaller agents handle pieces:<br/>billing check, schedule lookup,<br/>policy search, summary"]
+    Reports["Agents report results<br/>back to reviewer"]
+    Done{"Reviewer confirms<br/>the work is complete?"}
+    More["Reviewer sends them back<br/>with specific missing items"]
+    Reply["Reviewer drafts and sends<br/>the email response"]
+    Close["Reviewer manually ends<br/>the task"]
+
+    Email --> Trigger
+    Trigger --> Reviewer
+    Trigger --> Toolbelt
+    Toolbelt --> Reviewer
+    Reviewer --> Plan
+    Plan --> Agents
+    Agents --> Reports
+    Reports --> Done
+    Done -- no --> More
+    More --> Agents
+    Done -- yes --> Reply
+    Reply --> Close
+```
+
+The task is the structure around the agent. It decides when the work starts,
+which tools are visible, how smaller agents are assigned, what counts as done,
+and when the loop is allowed to stop. The same shape can handle technical work
+such as release checks, dependency upgrades, incident review, migration
+planning, benchmark follow-up, and codebase maintenance, or everyday work such
+as support triage, appointment scheduling, invoice follow-up, document intake,
+meeting preparation, and status reporting.
+
 ## Runtime Shape
 
 | Component | Role |
@@ -76,15 +141,34 @@ features.
 
 ## Getting Started
 
+Most users should start from the
+[GitHub Releases page](https://github.com/mkn8rn/SharpClaw/releases) instead
+of building the project in Visual Studio 2026 or from source. Release archives
+are published by runtime shape and by platform, so pick the smallest bundle
+that matches how you want to run SharpClaw.
+
+| Release family | Includes | Best fit |
+| --- | --- | --- |
+| Core | Core API only. | You already have a reverse proxy, service wrapper, or container host and only need the internal API. |
+| Server | Core API and Gateway. | You want a headless deployment that can expose public routes, webhooks, bots, or module-contributed gateway endpoints. |
+| Uno | Uno desktop client, Core API, and Gateway. | You want the local app experience with the bundled backend and optional gateway managed from the UI. |
+
+Each family is published for supported Windows, Linux, and macOS runtime
+identifiers such as `win-x64`, `linux-x64`, `linux-arm64`, `osx-x64`, and
+`osx-arm64` when the platform supports that shape.
+
+Developers who want to run from source can still build and start the Core API
+directly:
+
 ```bash
 dotnet build SharpClaw.Application.API/SharpClaw.Application.API.csproj
 dotnet run --project SharpClaw.Application.API/SharpClaw.Application.API.csproj
 ```
 
-Then launch the Uno client, create the first admin account, add a provider,
-sync models, create an agent, open a channel, and start chatting. Local
-environment templates live under each process's `Environment` folder and are
-copied into place when no local `.env` exists.
+Then launch the Uno client separately, create the first admin account, add a
+provider, sync models, create an agent, open a channel, and start chatting.
+Local environment templates live under each process's `Environment` folder and
+are copied into place when no local `.env` exists.
 
 ## Documentation
 
@@ -98,7 +182,9 @@ and local AppData log files are covered in [Logging](docs/Logging.md).
 ## License
 
 SharpClaw is licensed under the
-[GNU Affero General Public License v3.0](LICENSE.md). Report security issues
-through
+[GNU Affero General Public License v3.0](LICENSE.md). Some bundled modules,
+generated assets, documentation examples, or third-party components may carry
+their own license notices; check the files and package metadata in the part of
+the project you are using. Report security issues through
 [GitHub Private Vulnerability Reporting](https://github.com/mkn8rn/SharpClaw/security/advisories/new)
 rather than public issues.

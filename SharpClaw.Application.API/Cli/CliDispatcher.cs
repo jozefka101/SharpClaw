@@ -34,6 +34,8 @@ using SharpClaw.Application.Core.Services.Triggers;
 using SharpClaw.Contracts.Tasks;
 using SharpClaw.Contracts.Modules;
 using SharpClaw.Contracts.Chat;
+using SharpClaw.Infrastructure.Configuration;
+using SharpClaw.Utils.Instances;
 
 namespace SharpClaw.Application.API.Cli;
 
@@ -3360,7 +3362,7 @@ public static class CliDispatcher
     }
 
     /// <summary>
-    /// Invokes a module-provided CLI handler. For external (hot-loaded) modules
+    /// Invokes a module-provided CLI handler. For externally hosted modules
     /// the handler receives a service provider drawn from the module's own DI
     /// container so module-internal services resolve correctly. The host's
     /// service provider is passed through for bundled modules.
@@ -3369,25 +3371,25 @@ public static class CliDispatcher
         string moduleId, ModuleCliCommand cmd, string[] args,
         IServiceProvider hostSp, ModuleRegistry registry)
     {
-        var externalHost = registry.GetExternalHost(moduleId);
-        if (externalHost is null)
+        var runtimeHost = registry.GetRuntimeHost(moduleId);
+        if (runtimeHost is null)
         {
             await cmd.Handler(args, hostSp, CancellationToken.None);
             return;
         }
 
-        if (!externalHost.TryAcquireExecution())
+        if (!runtimeHost.TryAcquireExecution())
             throw new InvalidOperationException(
                 $"Module '{moduleId}' is unloading \u2014 cannot execute CLI commands.");
 
         try
         {
-            using var scope = externalHost.CreateScope();
+            using var scope = runtimeHost.CreateScope();
             await cmd.Handler(args, scope.ServiceProvider, CancellationToken.None);
         }
         finally
         {
-            externalHost.ReleaseExecution();
+            runtimeHost.ReleaseExecution();
         }
     }
 
@@ -3416,8 +3418,8 @@ public static class CliDispatcher
             "get" => await EnvHandlers.Read(svc),
             "set" => await HandleEnvSet(svc),
             "auth" => await EnvHandlers.CheckAuth(svc),
-            "status" => HandleEnvStatus(),
-            "unlock" => await HandleEnvUnlockAsync(),
+            "status" => HandleEnvStatus(sp.GetRequiredService<SharpClawInstancePaths>()),
+            "unlock" => await HandleEnvUnlockAsync(sp.GetRequiredService<SharpClawInstancePaths>()),
             _ => UsageResult($"Unknown sub-command: env {sub}. Try 'env get', 'env set', 'env auth', 'env status', or 'env unlock'.")
         };
     }
@@ -3438,11 +3440,9 @@ public static class CliDispatcher
         return await EnvHandlers.Write(new EnvWriteRequest(content), svc);
     }
 
-    private static IResult HandleEnvStatus()
+    private static IResult HandleEnvStatus(SharpClawInstancePaths instancePaths)
     {
-        var path = Path.Combine(
-            Path.GetDirectoryName(typeof(CliDispatcher).Assembly.Location)!,
-            "Environment", ".env");
+        var path = LocalEnvironment.ResolveActiveEnvFilePath(instancePaths);
 
         if (!File.Exists(path))
         {
@@ -3455,11 +3455,9 @@ public static class CliDispatcher
         return Results.Ok();
     }
 
-    private static async Task<IResult> HandleEnvUnlockAsync()
+    private static async Task<IResult> HandleEnvUnlockAsync(SharpClawInstancePaths instancePaths)
     {
-        var path = Path.Combine(
-            Path.GetDirectoryName(typeof(CliDispatcher).Assembly.Location)!,
-            "Environment", ".env");
+        var path = LocalEnvironment.ResolveActiveEnvFilePath(instancePaths);
 
         if (!File.Exists(path))
         {
@@ -3473,7 +3471,7 @@ public static class CliDispatcher
             return Results.Ok();
         }
 
-        var key = EncryptionKeyResolver.ResolveKey();
+        var key = EncryptionKeyResolver.ResolveKey(instancePaths);
         if (key is null)
         {
             Console.Error.WriteLine("Cannot resolve encryption key.");

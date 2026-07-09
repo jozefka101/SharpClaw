@@ -14,6 +14,7 @@ using SharpClaw.Application.API.Routing;
 using SharpClaw.Application.API.Webhooks;
 using SharpClaw.Application.Core.Clients;
 using SharpClaw.Application.Core.Modules;
+using SharpClaw.Application.Core.Modules.Foreign;
 using SharpClaw.Application.Infrastructure.Tasks;
 using SharpClaw.Application.Core.Services.Triggers;
 using SharpClaw.Application.Core.Services;
@@ -118,7 +119,7 @@ using var sessionLogCapture = SessionLogCapture.Install(sessionLogs);
 // builder.Configuration; the two sources are reconciled by reading the
 // same .env files.
 var earlyConfiguration = new ConfigurationBuilder()
-    .AddLocalEnvironment(isDevelopment: false)
+    .AddLocalEnvironment(isDevelopment: false, backendInstancePaths)
     .Build();
 
 var serilogOptions = SerilogEnvironmentOptions.FromConfiguration(earlyConfiguration);
@@ -189,7 +190,7 @@ try
         builder.WebHost.UseUrls(backendManifest.BaseUrl ?? "http://127.0.0.1:48923");
 
     // Configuration: environment files
-    builder.Configuration.AddLocalEnvironment(builder.Environment.IsDevelopment());
+    builder.Configuration.AddLocalEnvironment(builder.Environment.IsDevelopment(), backendInstancePaths);
 
     builder.Host.UseSerilog();
     builder.Logging.AddProvider(new SessionLogLoggerProvider(sessionLogs));
@@ -345,12 +346,14 @@ try
     builder.Services.AddScoped<IAgentJobReader, HostAgentJobReader>();
     builder.Services.AddSingleton<IAgentJobCostTracker, HostAgentJobCostTracker>();
     builder.Services.AddSingleton<IModelInfoProvider, HostModelInfoProvider>();
+    builder.Services.AddSingleton<IInProcessModuleSecretReader, HostInProcessModuleSecretReader>();
     builder.Services.AddScoped<IModelRegistrar, HostModelRegistrar>();
     builder.Services.AddSingleton<ChatCache>();
     builder.Services.AddScoped<IContainerProvisioner, HostContainerProvisioner>();
     builder.Services.AddScoped<IThreadResolver, HostThreadResolver>();
     builder.Services.AddSingleton<IModuleLifecycleManager, HostModuleLifecycleManager>();
     builder.Services.AddSingleton<IModuleInfoProvider, HostModuleInfoProvider>();
+    builder.Services.AddSingleton<IForeignModuleProtocolContractResolver, HostModuleProtocolContractResolver>();
 
     builder.Services.AddScoped<HeaderTagProcessor>();
     builder.Services.AddScoped<ChatService>();
@@ -397,7 +400,7 @@ try
 
     // ──────── PHASE 11 ─── Bundled-module discovery + ConfigureServices ────
     // Discover every bundled module's assembly, give each one a chance to
-    // contribute DI services and task-step descriptors, and gather task-script
+    // contribute DI services and task operation descriptors, and gather task-script
     // parser extensions.  ⚠ This MUST happen before builder.Build() because
     // the container is sealed at that point — disabled modules still need to
     // register their DbContext factories etc. so other services can resolve
@@ -410,17 +413,17 @@ try
         if (bundledModule is ITaskParserAware parserAware)
             TaskScriptParser.RegisterModule(parserAware.ParserExtension);
 
-        // Discover and register task-step descriptor providers from the
+        // Discover and register task operation descriptor providers from the
         // module's assembly so the central registry is populated before
         // any task script is parsed.
         var providerTypes = bundledModule.GetType().Assembly.GetTypes()
             .Where(t => !t.IsAbstract
                      && !t.IsInterface
-                     && typeof(ITaskStepDescriptorProvider).IsAssignableFrom(t)
+                     && typeof(ITaskOperationDescriptorProvider).IsAssignableFrom(t)
                      && t.GetConstructor(Type.EmptyTypes) is not null);
         foreach (var providerType in providerTypes)
         {
-            var provider = (ITaskStepDescriptorProvider)Activator.CreateInstance(providerType)!;
+            var provider = (ITaskOperationDescriptorProvider)Activator.CreateInstance(providerType)!;
             foreach (var descriptor in provider.Descriptors)
                 TaskStepRegistry.Default.Register(descriptor);
         }
@@ -753,6 +756,7 @@ try
             Log.Error(ex, "Module '{ModuleId}' failed to map endpoints", module.Id);
         }
     }
+    app.MapForeignModuleEndpoints(registry);
 
     // Webhook trigger routes — registered lazily after ApplicationStarted so
     // that TaskTriggerHostService has loaded its first binding set.  The

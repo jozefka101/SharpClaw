@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using SharpClaw.Application.Core.Modules;
+using SharpClaw.Application.Core.Modules.Foreign;
 using SharpClaw.Contracts.Entities.Core;
 using SharpClaw.Contracts.Entities.Core.Access;
 using SharpClaw.Contracts;
@@ -113,12 +114,24 @@ public sealed class ModuleService(
         var enabled = isExternal || (state?.Enabled ?? false);
         var toolCount = module.GetToolDefinitions().Count;
         var inlineToolCount = module.GetInlineToolDefinitions().Count;
-        var exportedContracts = module.ExportedContracts.Select(e => e.ContractName).ToArray();
-        var requiredContracts = module.RequiredContracts.Select(r => r.ContractName).ToArray();
+        var protocolModule = module as IForeignModuleProtocolContractModule;
+        var exportedContracts = module.ExportedContracts
+            .Select(e => e.ContractName)
+            .Concat(protocolModule?.ExportedProtocolContracts.Select(e => e.ContractName)
+                ?? Enumerable.Empty<string>())
+            .ToArray();
+        var requiredContracts = module.RequiredContracts
+            .Select(r => r.ContractName)
+            .Concat(protocolModule?.RequiredProtocolContracts.Select(r => r.ContractName)
+                ?? Enumerable.Empty<string>())
+            .ToArray();
 
         var allSatisfied = !module.RequiredContracts
             .Where(r => !r.Optional)
-            .Any(r => registry.ResolveContract(r.ContractName) is null);
+            .Any(r => registry.ResolveContract(r.ContractName) is null)
+            && !(protocolModule?.RequiredProtocolContracts
+                .Where(r => !r.Optional)
+                .Any(r => registry.ResolveProtocolContract(r.ContractName) is null) ?? false);
 
         return new ModuleDetailResponse(
             ModuleId: module.Id,
@@ -191,9 +204,12 @@ public sealed class ModuleService(
 
                 // Check unsatisfied dependencies before init
                 var unsatisfied = registry.GetUnsatisfiedRequirements(moduleId);
-                if (unsatisfied.Count > 0)
+                var unsatisfiedProtocol = registry.GetUnsatisfiedProtocolRequirements(moduleId);
+                if (unsatisfied.Count > 0 || unsatisfiedProtocol.Count > 0)
                 {
-                    var names = string.Join(", ", unsatisfied.Select(r => r.ContractName));
+                    var names = string.Join(", ",
+                        unsatisfied.Select(r => r.ContractName)
+                            .Concat(unsatisfiedProtocol.Select(r => r.ContractName)));
                     moduleDbContextRegistry.UnregisterModule(moduleId);
                     registry.Unregister(moduleId);
                     throw new InvalidOperationException(
@@ -236,7 +252,12 @@ public sealed class ModuleService(
             ?? throw new ArgumentException($"Unknown module: {moduleId}");
 
         // Check that no other enabled module depends on this module's contracts
-        var exportedNames = module.ExportedContracts.Select(e => e.ContractName).ToHashSet(StringComparer.Ordinal);
+        var protocolModule = module as IForeignModuleProtocolContractModule;
+        var exportedNames = module.ExportedContracts
+            .Select(e => e.ContractName)
+            .Concat(protocolModule?.ExportedProtocolContracts.Select(e => e.ContractName)
+                ?? Enumerable.Empty<string>())
+            .ToHashSet(StringComparer.Ordinal);
         if (exportedNames.Count > 0)
         {
             foreach (var other in registry.GetAllModules())
@@ -246,6 +267,12 @@ public sealed class ModuleService(
                     .Where(r => !r.Optional && exportedNames.Contains(r.ContractName))
                     .Select(r => r.ContractName)
                     .ToList();
+                if (other is IForeignModuleProtocolContractModule otherProtocolModule)
+                {
+                    deps.AddRange(otherProtocolModule.RequiredProtocolContracts
+                        .Where(r => !r.Optional && exportedNames.Contains(r.ContractName))
+                        .Select(r => r.ContractName));
+                }
                 if (deps.Count > 0)
                     throw new InvalidOperationException(
                         $"Cannot disable '{moduleId}': module '{other.Id}' depends on contract(s) {string.Join(", ", deps)}.");
@@ -319,11 +346,12 @@ public sealed class ModuleService(
         var json = await File.ReadAllTextAsync(manifestPath, ct);
         var manifest = System.Text.Json.JsonSerializer.Deserialize<ModuleManifest>(json, SecureJsonOptions.Manifest)
             ?? throw new InvalidOperationException($"Failed to parse manifest in '{canonicalModuleDir}'.");
+        var runtimeInfo = SharpClaw.Application.Core.Modules.ModuleManifestRuntimeInfo.FromJson(json);
 
         if (registry.GetModule(manifest.Id) is not null)
             throw new InvalidOperationException($"Module '{manifest.Id}' is already loaded.");
 
-        var host = ExternalModuleHost.Load(canonicalModuleDir, manifest, hostServices, loggerFactory);
+        var host = ExternalModuleHost.Load(canonicalModuleDir, manifest, runtimeInfo, hostServices, loggerFactory);
         try
         {
             registry.Register(host.Module, host);
@@ -391,7 +419,11 @@ public sealed class ModuleService(
 
         var dir = host.SourceDirectory;
         await UnloadExternalAsync(moduleId, ct);
-        return await LoadExternalAsync(dir, hostServices, ct);
+        return await LoadExternalFromAbsolutePathAsync(
+            dir,
+            hostServices,
+            ct,
+            persistDisabledEnvEntry: false);
     }
 
     /// <summary>
@@ -456,6 +488,7 @@ public sealed class ModuleService(
         var json = await File.ReadAllTextAsync(manifestPath, ct);
         var manifest = System.Text.Json.JsonSerializer.Deserialize<ModuleManifest>(json, SecureJsonOptions.Manifest)
             ?? throw new InvalidOperationException($"Failed to parse manifest in '{canonicalDir}'.");
+        var runtimeInfo = SharpClaw.Application.Core.Modules.ModuleManifestRuntimeInfo.FromJson(json);
 
         if (registry.GetModule(manifest.Id) is { } existingModule)
         {
@@ -475,7 +508,7 @@ public sealed class ModuleService(
             throw new InvalidOperationException($"Module '{manifest.Id}' is already loaded.");
         }
 
-        var host = ExternalModuleHost.Load(canonicalDir, manifest, hostServices, loggerFactory);
+        var host = ExternalModuleHost.Load(canonicalDir, manifest, runtimeInfo, hostServices, loggerFactory);
         try
         {
             registry.Register(host.Module, host);
@@ -503,6 +536,28 @@ public sealed class ModuleService(
             await host.DisposeAsync();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Restore a NuGet package that contains a complete SharpClaw module payload,
+    /// materialize it into the local package-module cache, and load it through
+    /// the same external-module lifecycle as directory-backed modules.
+    /// </summary>
+    public async Task<ModuleStateResponse> LoadExternalPackageAsync(
+        NuGetModulePackageReference package,
+        IServiceProvider hostServices,
+        CancellationToken ct = default)
+    {
+        var moduleDir = await NuGetModulePackageResolver.ResolveAsync(
+            package,
+            ResolveNuGetModulesDir(),
+            ct);
+
+        return await LoadExternalFromAbsolutePathAsync(
+            moduleDir,
+            hostServices,
+            ct,
+            persistDisabledEnvEntry: false);
     }
 
     public void RegisterModulePersistence(ISharpClawModule module)
@@ -540,7 +595,8 @@ public sealed class ModuleService(
 
     /// <summary>
     /// Load external modules defined in the <c>ExternalModules</c> configuration section.
-    /// Each entry must have a <c>Path</c>; optional <c>Enabled</c> (default <c>true</c>).
+    /// Each entry may use either a <c>Path</c> or a NuGet <c>PackageId</c> plus
+    /// <c>Version</c>; optional <c>Enabled</c> defaults to <c>true</c>.
     /// Failed enabled entries crash startup by default; set
     /// <c>Modules:CrashOnExternalModuleLoadFailure</c> to <c>false</c> to keep warning-only behavior.
     /// </summary>
@@ -555,9 +611,21 @@ public sealed class ModuleService(
         foreach (var entry in section.GetChildren())
         {
             var path = entry["Path"];
-            if (string.IsNullOrWhiteSpace(path))
+            var packageId = entry["PackageId"];
+            var version = entry["Version"];
+            var entryLabel = !string.IsNullOrWhiteSpace(path)
+                ? path
+                : !string.IsNullOrWhiteSpace(packageId)
+                    ? $"{packageId}/{version ?? "(missing-version)"}"
+                    : $"index {entry.Key}";
+            if (string.IsNullOrWhiteSpace(path)
+                && string.IsNullOrWhiteSpace(packageId)
+                && string.IsNullOrWhiteSpace(version))
             {
-                logger.LogWarning("ExternalModules entry at index {Index} has no Path — skipped", entry.Key);
+                logger.LogWarning(
+                    "ExternalModules entry at index {Index} has neither Path nor PackageId/Version - skipped",
+                    entry.Key);
+
                 continue;
             }
 
@@ -567,30 +635,60 @@ public sealed class ModuleService(
 
             if (!enabled)
             {
-                logger.LogInformation("ExternalModules entry '{Path}' is disabled — skipped",
-                    PathGuard.SanitizeForLog(path));
+                logger.LogInformation("ExternalModules entry '{Entry}' is disabled - skipped",
+                    PathGuard.SanitizeForLog(entryLabel));
                 continue;
             }
 
             try
             {
-                var result = await LoadExternalFromAbsolutePathAsync(
-                    path,
-                    hostServices,
-                    ct,
-                    persistDisabledEnvEntry: false);
+                ModuleStateResponse result;
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    result = await LoadExternalFromAbsolutePathAsync(
+                        path,
+                        hostServices,
+                        ct,
+                        persistDisabledEnvEntry: false);
+                }
+                else if (!string.IsNullOrWhiteSpace(packageId)
+                         || !string.IsNullOrWhiteSpace(version))
+                {
+                    if (string.IsNullOrWhiteSpace(packageId) || string.IsNullOrWhiteSpace(version))
+                    {
+                        throw new InvalidOperationException(
+                            "NuGet-backed ExternalModules entries require both PackageId and Version.");
+                    }
+
+                    result = await LoadExternalPackageAsync(
+                        new NuGetModulePackageReference(
+                            packageId,
+                            version,
+                            entry["Source"],
+                            entry["ModulePath"]),
+                        hostServices,
+                        ct);
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "ExternalModules entry at index {Index} has neither Path nor PackageId/Version - skipped",
+                        entry.Key);
+                    continue;
+                }
+
                 loaded.Add(result);
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to load .env external module from '{Path}'",
-                    PathGuard.SanitizeForLog(path));
+                logger.LogWarning(ex, "Failed to load .env external module from '{Entry}'",
+                    PathGuard.SanitizeForLog(entryLabel));
 
                 if (crashOnFailure)
                 {
                     throw new InvalidOperationException(
-                        $"Failed to load enabled external module configured at ExternalModules:{entry.Key}:Path. " +
-                        "Fix the module path or set ExternalModules entry Enabled=false. " +
+                        $"Failed to load enabled external module configured at ExternalModules:{entry.Key}. " +
+                        "Fix the module path or package reference, or set ExternalModules entry Enabled=false. " +
                         "Set Modules:CrashOnExternalModuleLoadFailure=false to allow startup to continue.",
                         ex);
                 }
@@ -605,6 +703,13 @@ public sealed class ModuleService(
         return Path.Combine(
             Path.GetDirectoryName(typeof(ModuleService).Assembly.Location)!,
             ModuleFileNames.ExternalModulesDir);
+    }
+
+    public static string ResolveNuGetModulesDir()
+    {
+        return Path.Combine(
+            Path.GetDirectoryName(typeof(ModuleService).Assembly.Location)!,
+            ModuleFileNames.NuGetModulesDir);
     }
 
     /// <summary>

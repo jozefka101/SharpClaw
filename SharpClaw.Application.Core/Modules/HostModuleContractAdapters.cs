@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using SharpClaw.Application.Core.Modules.Foreign;
 using SharpClaw.Contracts.Entities.Core.Clearance;
 using SharpClaw.Contracts.Entities.Core.Access;
 using SharpClaw.Contracts.Entities.Core.Context;
@@ -85,8 +86,7 @@ public sealed class HostAgentJobReader(AgentJobService jobs) : IAgentJobReader
 }
 
 public sealed class HostModelInfoProvider(
-    IServiceScopeFactory scopeFactory,
-    Contracts.Persistence.EncryptionOptions encryptionOptions) : IModelInfoProvider
+    IServiceScopeFactory scopeFactory) : IModelInfoProvider
 {
     public async Task<ModelProviderInfo?> GetModelProviderInfoAsync(Guid modelId, CancellationToken ct = default)
     {
@@ -100,12 +100,55 @@ public sealed class HostModelInfoProvider(
         if (model is null)
             return null;
 
-        var apiKey = string.IsNullOrEmpty(model.Provider.EncryptedApiKey)
-            ? string.Empty
-            : ApiKeyEncryptor.DecryptOrPassthrough(model.Provider.EncryptedApiKey, encryptionOptions.Key);
-
-        return new ModelProviderInfo(model.Name, model.Provider.ProviderKey, apiKey);
+        return new ModelProviderInfo(
+            model.Name,
+            model.Provider.ProviderKey,
+            RequiresApiKey: true,
+            HasApiKey: !string.IsNullOrEmpty(model.Provider.EncryptedApiKey));
     }
+}
+
+public sealed class HostInProcessModuleSecretReader(
+    IServiceScopeFactory scopeFactory,
+    Contracts.Persistence.EncryptionOptions encryptionOptions) : IInProcessModuleSecretReader
+{
+    public async Task<string?> GetProviderApiKeyAsync(
+        string providerKey, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(providerKey))
+            throw new ArgumentException("Provider key must not be blank.", nameof(providerKey));
+
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SharpClawDbContext>();
+
+        var encryptedApiKey = await db.Providers
+            .Where(provider => provider.ProviderKey == providerKey)
+            .Select(provider => provider.EncryptedApiKey)
+            .FirstOrDefaultAsync(ct);
+
+        return DecryptOrNull(encryptedApiKey);
+    }
+
+    public async Task<string?> GetModelProviderApiKeyAsync(
+        Guid modelId, CancellationToken ct = default)
+    {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SharpClawDbContext>();
+
+        var encryptedApiKey = await db.Models
+            .Where(model => model.Id == modelId)
+            .Select(model => model.Provider.EncryptedApiKey)
+            .FirstOrDefaultAsync(ct);
+
+        return DecryptOrNull(encryptedApiKey);
+    }
+
+    private string? DecryptOrNull(string? encryptedApiKey) =>
+        string.IsNullOrEmpty(encryptedApiKey)
+            ? null
+            : ApiKeyEncryptor.DecryptOrPassthrough(
+                encryptedApiKey,
+                encryptionOptions.Key);
 }
 
 /// <summary>
@@ -271,8 +314,24 @@ public sealed class HostModuleInfoProvider(ModuleRegistry registry) : IModuleInf
             .Select(m => new ModuleInfo(
                 m.Id,
                 m.ToolPrefix,
-                m.ExportedContracts.Select(e => e.ContractName).ToList()))
+                m.ExportedContracts
+                    .Select(e => e.ContractName)
+                    .Concat(
+                        m is IForeignModuleProtocolContractModule protocolModule
+                            ? protocolModule.ExportedProtocolContracts.Select(e => e.ContractName)
+                            : Enumerable.Empty<string>())
+                    .ToList()))
             .ToList();
+}
+
+public sealed class HostModuleProtocolContractResolver(
+    ModuleRegistry registry) : IForeignModuleProtocolContractResolver
+{
+    public IForeignModuleProtocolContractInvoker? Resolve(string contractName) =>
+        registry.ResolveProtocolContractInvoker(contractName);
+
+    public IReadOnlyList<ForeignModuleProtocolContractExport> GetAllExports() =>
+        registry.GetAllProtocolContractExports();
 }
 
 public sealed class HostModuleLifecycleManager(
@@ -287,8 +346,13 @@ public sealed class HostModuleLifecycleManager(
     public bool IsToolPrefixRegistered(string toolPrefix) =>
         registry.GetModuleByPrefix(toolPrefix) is not null;
 
-    public (ISharpClawModule Module, string ToolName)? FindToolByName(string toolName) =>
-        registry.FindToolByName(toolName);
+    public (ISharpClawCoreModule Module, string ToolName)? FindToolByName(string toolName)
+    {
+        var tool = registry.FindToolByName(toolName);
+        return tool is null
+            ? null
+            : ((ISharpClawCoreModule)tool.Value.Module, tool.Value.ToolName);
+    }
 
     public async Task<Contracts.Modules.ModuleStateResponse> LoadExternalAsync(
         string moduleDir, IServiceProvider hostServices, CancellationToken ct = default)
